@@ -33,7 +33,7 @@ def run_gui():
 
     def go():
         paths = filedialog.askopenfilenames(title="Select flight log(s)",
-                                            filetypes=[("Flight logs", "*.rlog *.tlog *.csv *.txt"), ("All", "*.*")])
+                                            filetypes=[("Flight logs", "*.rlog *.rflog *.tlog *.csv *.txt"), ("All", "*.*")])
         if not paths:
             return
         ov = {}
@@ -59,5 +59,5 @@ def run_gui():
         threading.Thread(target=work, daemon=True).start()
 
     tk.Button(root, text="Select log file(s) and analyse", command=go, height=2).pack(fill="x", padx=10, pady=6)
-    log("Supported: RFly .rlog, MAVLink .tlog, CSV export. Reports are saved next to the log in 'qc_reports'.")
+    log("Supported: RFly .rlog / .rflog, MAVLink .tlog, CSV export. Reports are saved next to the log in 'qc_reports'.")
     root.mainloop()

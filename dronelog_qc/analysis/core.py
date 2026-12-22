@@ -42,6 +42,7 @@ class Result:
     wind: Dict[str, object] = field(default_factory=dict)
     power: Dict[str, object] = field(default_factory=dict)
     tuning: List[dict] = field(default_factory=list)
+    attribution: Dict[str, object] = field(default_factory=dict)
     grid_t: np.ndarray = None
     grid: Dict[str, np.ndarray] = None
 
@@ -261,12 +262,43 @@ def _upset_and_impact(res):
         return
     i_up = idx[0]
     t_up = float(t[i_up])
-    # when did the excursion start? walk back while tilt keeps rising above 10 deg
-    j = i_up
-    while j > 0 and tilt[j - 1] > 8 and t[i_up] - t[j] < 5:
-        j -= 1
+    # when did the excursion start?
+    if "roll_sp" in g and "pitch_sp" in g:
+        # with a setpoint: the moment the attitude stopped following the command
+        err = np.hypot(g["roll"] - g["roll_sp"], g["pitch"] - g["pitch_sp"])
+        err = _smooth(np.nan_to_num(err, nan=99.0), 5)
+        g["_track_err"] = err
+        j = i_up
+        while j > 0 and err[j - 1] > 5 and t[i_up] - t[j] < 3:
+            j -= 1
+        up["start_method"] = "attitude stopped following the setpoint"
+        up["cmd_tilt_at_start"] = float(np.degrees(np.arccos(np.clip(
+            np.cos(np.radians(g["roll_sp"][j])) * np.cos(np.radians(g["pitch_sp"][j])), -1, 1))))
+    else:
+        # walk back while tilt keeps above 8 deg
+        j = i_up
+        while j > 0 and tilt[j - 1] > 8 and t[i_up] - t[j] < 5:
+            j -= 1
+        up["start_method"] = "tilt above 8 deg"
     t_start = float(t[j])
     up.update({"t_upset": t_up, "t_start": t_start, "tilt_peak": float(np.nanmax(tilt[i_up:i_up + 150]))})
+    if "alt_rel" in g:
+        up["alt_at_start"] = float(g["alt_rel"][j])
+    if "_hspeed" in g:
+        up["speed_at_start"] = float(np.nanmean(g["_hspeed"][max(0, j - 25):j + 1]))
+    # sudden external hit? yaw/body-rate kick + acceleration spike right at the departure, model well above ground
+    if up["start_method"].startswith("attitude") and "r" in g:
+        w0, w1 = max(0, j - 100), max(1, j - 5)
+        wk = slice(max(0, j - 3), min(len(t), j + 10))
+        base = np.nanpercentile(np.abs(g["r"][w0:w1]), 95) if w1 > w0 else 0
+        kick = float(np.nanmax(np.abs(g["r"][wk])))
+        acc_kick = None
+        if "accw_n" in g:
+            am = np.sqrt(g["accw_n"] ** 2 + g["accw_e"] ** 2 + g["accw_u"] ** 2)
+            acc_kick = float(np.nanmax(am[wk]))
+        up["yaw_kick_dps"], up["yaw_rate_before_p95"], up["accel_kick_ms2"] = kick, float(base), acc_kick
+        if kick > max(150.0, 2.0 * base) and up.get("alt_at_start", 0) > 2.0:
+            up["t_contact"] = t_start
     # which way did it go? (log axes)
     r0, p0 = g["roll"][i_up], g["pitch"][i_up]
     up["roll_at_upset"], up["pitch_at_upset"] = float(r0), float(p0)
@@ -316,14 +348,16 @@ def _upset_and_impact(res):
             up["motor_mean_after_impact"] = [float(np.nanmean(x)) for x in Mafter]
     # Narrative
     spread_pct = up.get("motor_spread_pct", 0)
-    detail = (f"Tilt went from <8 deg at t={t_start:.2f}s to {th['upset_angle_deg']:.0f} deg at t={t_up:.2f}s "
+    start_txt = ("the attitude stopped following the command" if up["start_method"].startswith("attitude")
+                 else "tilt was <8 deg")
+    detail = (f"At t={t_start:.2f}s {start_txt}; tilt reached {th['upset_angle_deg']:.0f} deg at t={t_up:.2f}s "
               f"(peak {up['tilt_peak']:.0f} deg; log roll {r0:.0f}, pitch {p0:.0f}). "
               f"Peak body rate {up.get('peak_rate_dps') or 0:.0f} deg/s. ")
     if names:
         detail += (f"During the dive the largest motor-to-motor difference was {up['motor_spread_during_dive_pwm']:.0f} us "
                    f"({spread_pct:.0f}% of range); motors at max: {'yes' if up['any_motor_at_max_during_dive'] else 'no'}.")
     res.add("Crash", "BAD", "Loss of attitude control (upset)", detail, "high", t_up)
-    if names and spread_pct < 15 and not up["any_motor_at_max_during_dive"]:
+    if names and spread_pct < 15 and not up["any_motor_at_max_during_dive"] and not fd.has("rc_pitch"):
         res.add("Crash", "BAD", "Controller did NOT fight the dive",
                 "While the model tipped over, all motors stayed close together and none hit the limit. "
                 "A failing motor/prop would make the controller push one side hard (big motor split / saturation) - that did not happen. "
@@ -336,8 +370,24 @@ def _upset_and_impact(res):
                 f"First motor at max at t={up['first_saturation_t']:.2f}s - the controller ran out of authority while recovering/falling.",
                 "high", up["first_saturation_t"])
     if t_imp is not None:
-        res.add("Crash", "BAD", "Ground impact detected",
-                f"Acceleration {up['peak_accel_ms2']:.0f} m/s^2 ({up['peak_accel_ms2'] / G:.1f} g) at t={t_imp:.2f}s.", "high", t_imp)
+        alt_imp = float(np.interp(t_imp, t, np.nan_to_num(g["alt_rel"]))) if "alt_rel" in g else 0.0
+        up["alt_at_impact"] = alt_imp
+        if alt_imp > 3.0:
+            res.add("Crash", "BAD", "Mid-air impact (not the ground)",
+                    f"Acceleration {up['peak_accel_ms2']:.0f} m/s^2 ({up['peak_accel_ms2'] / G:.1f} g) at t={t_imp:.2f}s while still "
+                    f"{alt_imp:.1f} m above the take-off point - the model hit an object (tree, pole, wire, building) or broke up in the air.",
+                    "high", t_imp)
+        else:
+            res.add("Crash", "BAD", "Ground impact detected",
+                    f"Acceleration {up['peak_accel_ms2']:.0f} m/s^2 ({up['peak_accel_ms2'] / G:.1f} g) at t={t_imp:.2f}s.", "high", t_imp)
+    # log ended mid-air while falling?
+    if "vel_u" in g and "alt_rel" in g:
+        vz_end, alt_end = float(g["vel_u"][-1]), float(g["alt_rel"][-1])
+        if vz_end < -4 and alt_end > 0.5:
+            up["log_ended_falling"] = (vz_end, alt_end)
+            res.add("Crash", "INFO", "Log stopped while the model was still falling",
+                    f"Last record: {alt_end:.1f} m above take-off, falling at {-vz_end:.1f} m/s. The ground impact happened after the "
+                    "log stopped (impact cut the power / SD write).", "high", float(t[-1]))
     if up.get("motors_running_after_impact_s", 0) > 2:
         res.add("Safety", "BAD", "Motors kept running after the crash",
                 f"Motors were still powered for {up['motors_running_after_impact_s']:.0f} s after impact "
@@ -559,6 +609,8 @@ def _attitude_consistency(res):
     fd, up = res.fd, res.upset
     if not (fd.has("qw") and fd.has("accw_n") and up.get("t_start") is not None):
         return
+    if up.get("t_contact") is not None:
+        return   # a collision dominates the accelerations - the check is meaningless
     t = np.arange(up["t_start"] - 0.5, up["t_upset"] + 0.6, 0.01)
     R = _quat_R(fd, t)
     bz = -R[:, 2, :]

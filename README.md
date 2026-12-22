@@ -1,7 +1,7 @@
 # Drone Log QC (offline)
 
 Drop a flight log in, get a **PDF QC report** + an **offline 3D replay**.
-Works fully offline. Built for the RFly autopilot (`.rlog`, viewed in the RflySim log replayer),
+Works fully offline. Built for the RFly autopilot (`.rlog` and the newer `.rflog`, viewed in the RflySim log replayer),
 also reads MAVLink `.tlog` (Mission Planner / QGC) and CSV exports.
 
 ## Handbook
@@ -16,6 +16,10 @@ check. Rebuild with `python -m dronelog_qc --handbook docs/DroneLogQC_Handbook.p
 - **Diagnosis & action plan**: one card per detected issue - evidence, meaning, ranked causes with the area
   to look at, tick-box physical checks, fix.
 - **QC verdict** (PASS / PASS WITH WARNINGS / FAIL) and every finding with evidence + confidence.
+- **Pilot or machine?** (crash attribution): decodes the RC sticks and rebuilds the attitude the autopilot was
+  commanding, then says who moved the model - the pilot's sticks or the autopilot by itself - with the pilot's
+  reaction time, whether the last input pointed toward or away from the drift, the GPS state per receiver, and a
+  second-by-second event timeline.
 - **Crash / upset reconstruction**: when control was lost, whether the controller fought it
   (motor split / saturation) or not, impact time and g-force, motors still running after the crash.
 - **Movement timeline**: ground / climb / hover / cruise / turn / braking / descent / UPSET, with speed,
@@ -43,16 +47,18 @@ Settings (motor layout, PWM range, thresholds, tuning step sizes): `config/defau
 ## Docs
 - `docs/RLOG_FORMAT.md` - the reverse-engineered `.rlog` format and how each field was verified.
 - `docs/ADRC_TUNING_GUIDE.md` - what b0 means, how to start a new model, how to read the advice.
-- `docs/SAMPLE_LOG_202511081618.md` - findings on the first sample log (a crash).
+- `docs/SAMPLE_LOG_202511081618.md` - findings on the first sample log (a crash; updated with the stick data).
+- `docs/CRASH_202612091845.md` - tree-strike investigation: pilot or machine? (worked example of the attribution).
 - `docs/AUTOPILOT_ORIGIN_CHECK.md` - what the log says about where the autopilot software comes from,
   and how to verify it.
 
 ## Detected issues (all verified on simulated faults)
-Crash types: uncommanded upset, motor/prop failure (names the motor), power loss in air, collision, hard
-landing, no crash-disarm. Motors: single weak motor, CG offset, yaw/diagonal imbalance, saturation high/low,
+Crash types: uncommanded upset, stick-commanded upset, no recovery after stick release, uncommanded drift
+(autopilot moved the model with sticks centred), pilot reaction time / wrong-direction input, mid-air collision
+with an object, motor/prop failure (names the motor), power loss in air, hard landing, no crash-disarm. Motors: single weak motor, CG offset, yaw/diagonal imbalance, saturation high/low,
 low thrust reserve, ESC desync, layout mismatch. Control: fast wobble, wobble only when braking, sluggish.
-Sensors: vibration (flight / ground idle), estimator mismatch, GPS glitch, weak GPS, hover drift, altitude
-hold. Environment: wind speed + direction. Power: low voltage, battery sag. Data: log gaps.
+Sensors: vibration (flight / ground idle), estimator mismatch, GPS glitch, GPS receiver failure (per receiver
+on dual-GPS airframes), satellite collapse, weak GPS, hover drift, altitude hold. Environment: wind speed + direction. Power: low voltage, battery sag. Data: log gaps.
 
 ## Tests
 `python -W ignore tests/test_loaders.py` and `python tests/test_detection.py` (simulates 14 faults with

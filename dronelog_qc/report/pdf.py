@@ -139,11 +139,14 @@ def chart_upset(res):
     if up.get("t_start") is None:
         return None
     fd = res.fd
-    a, b = up["t_start"] - 3.0, (up.get("t_impact") or up["t_upset"] + 3) + 1.0
+    a, b = up["t_start"] - 3.0, max(up.get("t_impact") or 0, up["t_upset"] + 1.5) + 1.0
     fig, ax = plt.subplots(4, 1, figsize=(10, 8), sharex=True)
     for k, c in (("roll", "#d32f2f"), ("pitch", "#1976d2")):
         tt, v = fd.get(k); m = (tt >= a) & (tt <= b); ax[0].plot(tt[m], v[m], color=c, label=k)
-    ax[0].set_ylabel("deg"); ax[0].legend(fontsize=7)
+        if fd.has(k + "_sp"):
+            tt, v = fd.get(k + "_sp"); m = (tt >= a) & (tt <= b)
+            ax[0].plot(tt[m], np.clip(v[m], -90, 90), color=c, ls="--", lw=0.9, label=k + " command")
+    ax[0].set_ylabel("deg"); ax[0].legend(fontsize=7, ncol=4)
     for i, n in enumerate(fd.motor_names()):
         tt, v = fd.get(n); m = (tt >= a) & (tt <= b)
         ax[1].plot(tt[m], v[m], ".-", ms=3, lw=0.9, color=MOTOR_COLORS[i], label=f"M{i + 1}")
@@ -166,9 +169,110 @@ def chart_upset(res):
         for key, c in (("t_start", "#e53935"), ("t_upset", "#b71c1c"), ("first_saturation_t", "#6a1b9a"), ("t_impact", "k")):
             if up.get(key) is not None:
                 x.axvline(up[key], color=c, ls="--", lw=0.9)
-    ax[0].set_title("Upset zoom  (red dashed = upset start / 60 deg, purple = first motor saturation, black = impact)", fontsize=8.5)
+    ax[0].set_title("Upset zoom  (red dashed = departure from command / 60 deg, purple = first motor saturation, black = impact)", fontsize=8.5)
     fig.tight_layout()
     return fig
+
+
+def chart_attribution(res):
+    """Sticks vs commanded/actual attitude vs GPS health around the crash."""
+    att, up, fd = res.attribution, res.upset, res.fd
+    t, g = res.grid_t, res.grid
+    te = up.get("t_contact") or up.get("t_start")
+    if te is None:
+        return None
+    d = att.get("drift") or {}
+    a = min(d.get("t0", te) - 12, te - 15)
+    gi = res.control.get("gps", {})
+    for info in gi.values():
+        for k in ("t_drop_start", "t_divergence_start"):
+            if k in info and te - 40 < info[k] < a:
+                a = info[k] - 3
+    b = min(float(t[-1]), (up.get("t_impact") or te) + 2.5)
+    m = (t >= a) & (t <= b)
+    fig, ax = plt.subplots(4, 1, figsize=(10, 9), sharex=True)
+    for key, lab, c in (("_dev_rc_pitch", "pitch stick (- = forward)", "#1976d2"), ("_dev_rc_roll", "roll stick (- = left)", "#d32f2f"),
+                        ("_dev_rc_throttle", "throttle stick", "#616161"), ("_dev_rc_yaw", "yaw stick", "#388e3c")):
+        if key in g:
+            ax[0].step(t[m], g[key][m], where="post", color=c, lw=1.1, label=lab)
+    ax[0].set_ylabel("Pilot sticks [%]"); ax[0].set_ylim(-105, 105); ax[0].legend(fontsize=7, ncol=4, loc="lower left")
+    for k, c in (("pitch", "#1976d2"), ("roll", "#d32f2f")):
+        if k in g:
+            ax[1].plot(t[m], np.clip(g[k][m], -60, 60), color=c, lw=1, label=f"{k} actual")
+        if k + "_sp" in g:
+            ax[1].plot(t[m], np.clip(g[k + "_sp"][m], -60, 60), color=c, lw=1, ls="--", label=f"{k} commanded by autopilot")
+    ax[1].set_ylabel("Attitude [deg]"); ax[1].legend(fontsize=7, ncol=2, loc="lower left")
+    k = 1
+    while fd.has(f"gps{k}_sats"):
+        tt, v = fd.get(f"gps{k}_sats"); mm = (tt >= a) & (tt <= b)
+        ax[2].plot(tt[mm], v[mm], lw=1.1, label=f"GPS{k} satellites")
+        k += 1
+    if k == 1 and fd.has("gps_sats"):
+        tt, v = fd.get("gps_sats"); mm = (tt >= a) & (tt <= b)
+        ax[2].plot(tt[mm], v[mm], lw=1.1, label="GPS satellites")
+    ax[2].set_ylabel("Satellites"); ax[2].legend(fontsize=7, loc="lower left")
+    if "alt_rel" in g:
+        ax[3].plot(t[m], g["alt_rel"][m], "k", lw=1.2, label="altitude [m]")
+    if "_hspeed" in g:
+        ax[3].plot(t[m], g["_hspeed"][m], color="#1565c0", lw=1, label="horizontal speed (autopilot estimate) [m/s]")
+    ax[3].legend(fontsize=7, loc="upper right"); ax[3].set_xlabel("Time [s]")
+    for x in ax:
+        x.grid(alpha=0.3)
+        if d.get("t0"):
+            x.axvspan(d["t0"], d.get("t_end", te), color="#ffcc80", alpha=0.35)
+        x.axvline(te, color="k", ls="--", lw=0.9)
+        if d.get("t_react"):
+            x.axvline(d["t_react"], color="#6a1b9a", ls=":", lw=1)
+    ax[0].set_title("Orange band = autopilot moving the model with sticks centred, purple = first pilot correction, "
+                    "black = contact / departure", fontsize=8.5)
+    fig.tight_layout()
+    return fig
+
+
+def attribution_section(res):
+    att = res.attribution
+    if not att or att.get("primary") in (None, "NONE"):
+        return []
+    el = [Paragraph("Pilot or machine? (crash attribution)", H2)]
+    prim = att["primary"]
+    col = "#6a1b9a" if prim.startswith("PILOT") else "#c62828" if prim.startswith("MACHINE") else "#455a64"
+    box = Table([[Paragraph(f"<font color='white' size=11><b>Primary cause: {prim}</b></font><br/>"
+                            f"<font color='white'>{att['verdict']}</font>", BODY)]], colWidths=[182 * mm])
+    box.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(col)),
+                             ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+    el.append(box)
+    el.append(Spacer(1, 4))
+
+    def col_items(items):
+        return "<br/>".join("- " + x for x in items) if items else "nothing found"
+    rows = [["Machine / autopilot", "Environment / GPS", "Pilot / operation"],
+            [col_items(att.get("machine", [])), col_items(att.get("environment", [])), col_items(att.get("pilot", []))]]
+    el.append(_tbl(rows, [61, 60, 61]))
+    d = att.get("drift")
+    if d:
+        el.append(Paragraph(
+            f"<b>Key evidence.</b> From t={d['t0']:.1f}s the autopilot's own attitude command (reconstructed from the ADRC "
+            f"log) tilted the model up to {d['peak_tilt']:.0f} deg towards {d['dir']} while the pilot's pitch/roll sticks "
+            f"were centred. " + (f"The pilot's first pitch/roll input came {d['reaction_s']:.1f}s later. " if d.get("reaction_s") else "")
+            + (f"The last input (t={d['final_input_t']:.2f}s) pointed {d['final_vs_drift_deg']:.0f} deg from the drift "
+               f"direction ({'same way - towards the obstacle' if d['final_vs_drift_deg'] < 60 else 'braking - correct' if d['final_vs_drift_deg'] > 120 else 'sideways'}). "
+               if d.get("final_input_t") else "")
+            + "Stick directions are decoded from the log and were cross-checked on two flights (pitch stick low = nose down).",
+            BODY))
+    tl = att.get("timeline", [])
+    if tl:
+        el.append(Paragraph("Event timeline", H2))
+        te = res.upset.get("t_contact") or res.upset.get("t_start") or 0
+        rows = [["t [s]", "Event"]]
+        for tt, txt in tl:
+            if tt >= te - 30 or "GPS" in txt or "Take-off" in txt:
+                rows.append([f"{tt:.2f}", txt])
+        el.append(_tbl(rows, [18, 164]))
+        el.append(Paragraph("Times are seconds from the start of the log. Stick percentages: 0 = centre, +-100 = full.", SMALL))
+    f = chart_attribution(res)
+    if f:
+        el.append(_fig_to_img(f))
+    return el
 
 
 def chart_motor_balance(res):
@@ -293,6 +397,9 @@ def build_pdf(res, out_path, log_name=None):
         rows.append([f.severity, f.area, f.title + (f" (t={f.t:.1f}s)" if f.t is not None else ""), f.detail, f.confidence])
         extra.append(("TEXTCOLOR", (0, i), (0, i), SEV_COLOR.get(f.severity, colors.black)))
     el.append(_tbl(rows, [13, 17, 38, 100, 14], extra=extra))
+    if res.attribution.get("primary") not in (None, "NONE"):
+        el.append(PageBreak())
+        el.extend(attribution_section(res))
     el.extend(where_section(res))
     el.extend(action_plan(res))
 
@@ -412,44 +519,39 @@ def build_pdf(res, out_path, log_name=None):
 
 
 def _upset_story(res):
-    up, fd = res.upset, res.fd
+    up, att = res.upset, res.attribution
     parts = []
-    t, g = res.grid_t, res.grid
-    pre = []
-    names = fd.motor_names()
-    if names:
-        mm = np.nanmean(np.vstack([g[n] for n in names]), axis=0)
-        w = (t >= up["t_start"] - 2.5) & (t <= up["t_start"])
-        if w.any():
-            drop = np.nanmax(mm[w]) - np.nanmin(mm[w])
-            if drop > 100:
-                i_hi, i_lo = np.nanargmax(np.where(w, mm, -1)), np.nanargmin(np.where(w, mm, 9e9))
-                pre.append(f"average motor output changed by {drop:.0f} us between t={t[i_hi]:.1f}s and t={t[i_lo]:.1f}s "
-                           f"(collective/throttle change just before the upset)")
-    if fd.has("x1c40_b2"):
-        tt, v = fd.get("x1c40_b2")
-        base = np.median(v)
-        ch = tt[(v != base) & (tt > up["t_start"] - 3) & (tt < (up.get("t_impact") or up["t_upset"] + 5))]
-        if ch.size:
-            pre.append("status packet 0x1C/132 changed at t=" + ", ".join(f"{x:.2f}" for x in ch[:6]) +
-                       "s (meaning not decoded yet - possibly a command/mode event)")
-    parts.append(f"<b>1. Before:</b> normal flight from take-off ({res.summary.get('takeoff_t', 0):.1f}s), motors balanced. "
-                 + ("Shortly before the upset: " + "; ".join(pre) + "." if pre else ""))
-    parts.append(f"<b>2. Upset:</b> from t={up['t_start']:.2f}s the model tipped (log roll {up['roll_at_upset']:.0f}, "
-                 f"pitch {up['pitch_at_upset']:.0f} deg at the 60 deg point) and reached {up['tilt_peak']:.0f} deg. "
-                 f"Peak rotation {up.get('peak_rate_dps') or 0:.0f} deg/s. Motor split during the dive only "
-                 f"{up.get('motor_spread_during_dive_pwm', 0):.0f} us, no motor at max.")
+    tko = res.summary.get("takeoff_t")
+    parts.append(f"<b>1. Before:</b> take-off at {tko:.1f}s." if tko is not None else "<b>1. Before:</b> -")
+    d = att.get("drift") if att else None
+    if d:
+        parts[-1] += (f" From t={d['t0']:.1f}s the autopilot moved the model {d['dir']} on its own (tilt command up to "
+                      f"{d['peak_tilt']:.0f} deg, pilot pitch/roll sticks centred).")
+    if up.get("t_contact"):
+        parts.append(f"<b>2. Contact:</b> at t={up['t_contact']:.2f}s, {up.get('alt_at_start', 0):.1f} m above take-off, the "
+                     f"attitude suddenly stopped following the command: yaw kick {up.get('yaw_kick_dps', 0):.0f} deg/s, "
+                     f"{(up.get('accel_kick_ms2') or 0) / 9.81:.0f} g spike - a strike on an object.")
+    else:
+        parts.append(f"<b>2. Departure:</b> from t={up['t_start']:.2f}s ({up.get('start_method', '')}).")
+    parts.append(f"<b>3. Upset:</b> 60 deg passed at t={up['t_upset']:.2f}s, peak {up['tilt_peak']:.0f} deg, rotation up to "
+                 f"{up.get('peak_rate_dps') or 0:.0f} deg/s. Largest motor split {up.get('motor_spread_during_dive_pwm', 0):.0f} us "
+                 f"({up.get('motor_spread_pct', 0):.0f}% of range); motor at max: "
+                 f"{'yes' if up.get('any_motor_at_max_during_dive') else 'no'}.")
     if up.get("first_saturation_t"):
-        parts.append(f"<b>3. Recovery attempt:</b> first motor reached max at t={up['first_saturation_t']:.2f}s "
-                     "(after the model was already far over and falling).")
+        parts.append(f"<b>4. Recovery attempt:</b> first motor at max at t={up['first_saturation_t']:.2f}s.")
     if up.get("t_impact"):
-        parts.append(f"<b>4. Impact:</b> t={up['t_impact']:.2f}s, {up['peak_accel_ms2'] / 9.81:.0f} g.")
-    if up.get("motors_running_after_impact_s"):
-        parts.append(f"<b>5. After:</b> motors kept running {up['motors_running_after_impact_s']:.0f}s after impact.")
-    parts.append("<b>Interpretation:</b> a motor/prop failure normally shows one motor driven to max with the others reduced "
-                 "<i>before</i> the attitude is lost. Here the controller output stayed small while the model tipped, "
-                 "which points to a commanded attitude (outer loop / mode / RC input) or a control-software fault. "
-                 "To prove it, the autopilot must also log the attitude setpoint and RC/mode state.")
+        where = "in the air (object)" if (up.get("alt_at_impact") or 0) > 3 else "ground"
+        parts.append(f"<b>5. Impact:</b> t={up['t_impact']:.2f}s, {up['peak_accel_ms2'] / 9.81:.0f} g, {where}.")
+    if up.get("log_ended_falling"):
+        vz, al = up["log_ended_falling"]
+        parts.append(f"<b>6. End of log:</b> still {al:.1f} m up, falling {-vz:.1f} m/s - ground impact after the log stopped.")
+    if up.get("motors_running_after_impact_s", 0) > 2:
+        parts.append(f"<b>After:</b> motors kept running {up['motors_running_after_impact_s']:.0f}s after impact.")
+    if att and att.get("verdict"):
+        parts.append(f"<b>Interpretation:</b> {att['verdict']}")
+    elif up.get("motor_spread_pct", 100) < 15 and not up.get("any_motor_at_max_during_dive"):
+        parts.append("<b>Interpretation:</b> the controller output stayed small while the model tipped, which points to a "
+                     "commanded attitude or a control-software fault rather than a motor failure. Log RC input and setpoints to prove it.")
     return "<br/>".join(parts)
 
 

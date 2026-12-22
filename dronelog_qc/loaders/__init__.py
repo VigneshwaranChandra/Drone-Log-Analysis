@@ -8,7 +8,7 @@ def load_any(path: str) -> FlightData:
     ext = os.path.splitext(path)[1].lower()
     with open(path, "rb") as f:
         head = f.read(16)
-    if ext == ".rlog" or head[:2] == b"AC" and b"RLog" in head:
+    if ext in (".rlog", ".rflog") or head[:2] == b"AC" and (b"RLog" in head or b"RFly" in head):
         from .rlog import load_rlog
         return load_rlog(path)
     if ext == ".tlog":
@@ -17,4 +17,4 @@ def load_any(path: str) -> FlightData:
     if ext in (".csv", ".txt", ".tsv"):
         from .csvlog import load_csv
         return load_csv(path)
-    raise ValueError(f"Unsupported log type: {path} (supported: .rlog .tlog .csv)")
+    raise ValueError(f"Unsupported log type: {path} (supported: .rlog .rflog .tlog .csv)")

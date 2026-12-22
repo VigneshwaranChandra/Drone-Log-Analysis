@@ -33,6 +33,78 @@ ISSUES = {
                    "Re-calibrate IMU and compass; check autopilot mount is firm (no rotation in the mount)."],
         "fix": "Find the command source first. Until proven, limit max tilt/speed, and do not fly over people.",
     },
+    "uncommanded_drift": {
+        "title": "Uncommanded movement (autopilot moved the model by itself)",
+        "means": "The autopilot tilted the model and flew it sideways while the pilot's pitch/roll sticks were centred. "
+                 "In a GPS/position mode this almost always means the navigation data (GPS position/velocity) was wrong, "
+                 "or a mode/command (RTL, go-to, mission) was active.",
+        "detect": "Attitude setpoint (or tilt) above 6 deg for > 1 s, after removing the steady wind lean, with pitch/roll "
+                  "sticks inside +-8% for the previous 1.5 s.",
+        "causes": [("GPS glitch: low satellites, multipath near trees/buildings, interference", "EXTERNAL"),
+                   ("Bad GPS installation (antenna under carbon/metal, near power wires, VTX, camera)", "MODEL"),
+                   ("Second GPS failed and the autopilot did not reject the remaining bad one", "FIRMWARE"),
+                   ("Mode / GCS command (RTL, go-to, mission) active without the pilot knowing", "GCS"),
+                   ("Compass/heading error (model flies the wrong way while 'correcting')", "AUTOPILOT")],
+        "checks": ["Check the GPS findings at the same time (satellites, position jump, receiver failure).",
+                   "Ask the GCS operator if any button (RTL / land / go-to) was pressed; check the GCS event log.",
+                   "Inspect the GPS antenna(s): position, cable, connector, distance from power wiring and video TX.",
+                   "Do a compass calibration away from metal; check heading against a real compass."],
+        "fix": "Do not fly in GPS-hold near obstacles with weak GPS (< 12 sats). Pilot must switch to attitude mode / take "
+               "over immediately when the model moves without stick input. Ask the vendor for GPS glitch protection "
+               "(reject jumps, switch to the healthy receiver, warn the pilot).",
+    },
+    "gps_receiver_failure": {
+        "title": "GPS receiver failed in flight",
+        "means": "One GPS receiver lost its fix (no satellites / fix type < 3) during the flight and did not recover. "
+                 "With two receivers the model then flies on one, with no backup and no warning.",
+        "detect": "Receiver flag 'healthy' cleared or fix < 3 or satellites < 4 for > 3 s while airborne.",
+        "causes": [("Antenna blocked / damaged / loose cable or connector", "AUTOPILOT"),
+                   ("Interference from on-board electronics (VTX, camera, ESC wires, power module)", "MODEL"),
+                   ("Receiver overheating or power-supply dropout", "AUTOPILOT"),
+                   ("Jamming / strong RF source nearby", "EXTERNAL")],
+        "checks": ["Check both GPS cables/connectors; wiggle-test with the log running.",
+                   "Compare satellites of both receivers on the ground for 5 min: they should be within 2-3 sats.",
+                   "Move the failed receiver away from power wiring and transmitters; test again.",
+                   "Ask the vendor what the autopilot does when one GPS fails (warning? failsafe?)."],
+        "fix": "Replace / relocate the failed receiver; enable a GCS warning and a failsafe (hold / land) on GPS loss.",
+    },
+    "pilot_reaction": {
+        "title": "Pilot reaction to an unexpected movement",
+        "means": "How long the pilot took to correct an uncommanded drift, and whether the correction was in the right "
+                 "direction (away from the drift) or the wrong one.",
+        "detect": "Time from drift start to the first pitch/roll stick input; direction of the last input vs the drift.",
+        "causes": [("Pilot busy with another control (descending / yawing) and not watching position", "PILOT"),
+                   ("Orientation confusion (nose towards the pilot -> stick directions reversed)", "PILOT"),
+                   ("Model far away / low near trees -> drift hard to see", "PILOT")],
+        "checks": ["Review the timeline with the pilot: where was the nose pointing, where did they stand?",
+                   "Check if the pilot knew the GPS warnings (GCS showed satellites?)."],
+        "fix": "Training: on any uncommanded drift -> stop descending, climb away from obstacles, brake opposite to the "
+               "drift, switch to attitude mode if GPS is bad. Keep the nose pointing away from the pilot near obstacles.",
+    },
+    "pilot_input": {
+        "title": "Upset started by a stick input",
+        "means": "A large pitch/roll stick input came right before the model tipped over: the attitude was commanded.",
+        "detect": "Pitch or roll stick >= 60% in the 1.5 s before the upset.",
+        "causes": [("Pilot input (intended manoeuvre that went too far, or mistake)", "PILOT"),
+                   ("No / too large tilt limit in the flight mode", "GCS"),
+                   ("RC trim / channel mapping / reversed channel", "GCS")],
+        "checks": ["Ask the pilot what they wanted to do.", "Check the max tilt angle parameter of the mode used.",
+                   "Check RC channel direction and end points in the GCS."],
+        "fix": "Set a sensible max tilt (20-35 deg); train in a safe area; confirm channel directions on the bench.",
+    },
+    "no_recovery": {
+        "title": "Autopilot did not level the model after the stick was released",
+        "means": "After the pilot centred the stick the model stayed far over (> 45 deg) for seconds. In a self-levelling "
+                 "mode it must return to level within about half a second.",
+        "detect": "Tilt > 45 deg for 80% of the 0.3-2.5 s after the pitch/roll sticks returned to centre.",
+        "causes": [("Flight mode without self-levelling (rate/acro/manual) selected", "GCS"),
+                   ("Controller saturation / integrator wind-up in the firmware", "FIRMWARE"),
+                   ("Motor output limit too low to recover from a large angle", "GCS")],
+        "checks": ["Which flight mode was active? (log does not record it - ask the pilot / GCS).",
+                   "Ask the vendor how the ADRC attitude loop handles > 45 deg and wind-up.",
+                   "Bench test (props off): tilt the model 60 deg, centre sticks, watch if motors try to level it."],
+        "fix": "Vendor must fix recovery from large angles; until then, limit max tilt and fly self-levelling modes only.",
+    },
     "motor_failure": {
         "title": "Motor / ESC / propeller lost thrust in flight",
         "means": "One motor was commanded to the maximum (the controller asks for more and gets nothing) while the "

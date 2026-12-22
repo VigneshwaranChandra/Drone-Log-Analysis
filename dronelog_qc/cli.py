@@ -44,7 +44,7 @@ def process(log_path, out_dir=None, cfg=None, log=print):
     js = os.path.join(out_dir, base + "_findings.json")
     with open(js, "w", encoding="utf-8") as f:
         json.dump({"summary": res.summary, "findings": [vars(x) for x in res.findings],
-                   "tuning": res.tuning, "upset": res.upset}, f, indent=1, default=float)
+                   "tuning": res.tuning, "upset": res.upset, "attribution": res.attribution}, f, indent=1, default=float)
     for x in res.findings:
         if x.severity in ("BAD", "WARN"):
             log(f"  [{x.severity}] {x.title}")
@@ -52,7 +52,7 @@ def process(log_path, out_dir=None, cfg=None, log=print):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Offline drone flight-log QC (RFly .rlog, MAVLink .tlog, CSV) -> PDF")
+    ap = argparse.ArgumentParser(description="Offline drone flight-log QC (RFly .rlog/.rflog, MAVLink .tlog, CSV) -> PDF")
     ap.add_argument("logs", nargs="*", help="log files")
     ap.add_argument("-o", "--out", help="output folder (default: <log folder>/qc_reports)")
     ap.add_argument("-c", "--config", help="config JSON (default: config/default.json)")

@@ -106,7 +106,7 @@ def load_rlog(path: str) -> FlightData:
             elif pid == 0x20 and len(p) == 72:
                 raw["kin"].append((tick,) + struct.unpack("<9d", p))
             elif pid == 0x1C and len(p) == 88:
-                raw["gps"].append((tick, p[2], p[3]) + struct.unpack_from("<10d", p, 8))
+                raw["gps"].append((tick, p[2], p[3]) + struct.unpack_from("<10d", p, 8) + (p[0],))
             elif pid == 0x1C and len(p) == 32:
                 raw["x1c40"].append((tick,) + tuple(p[:8]) + struct.unpack_from("<d", p, 24))
             elif pid == 0x01 and len(p) >= 44:
@@ -147,22 +147,18 @@ def load_rlog(path: str) -> FlightData:
         fd.add("accw_n", t, a[:, 7]); fd.add("accw_e", t, a[:, 8]); fd.add("accw_u", t, -a[:, 9])
         fd.add("alt_rel", t, -(a[:, 3] - a[0, 3]))
     if "gps" in arr:
-        a = arr["gps"]
-        t = T(a)
-        fd.add("gps_sats", t, a[:, 1]); fd.add("gps_fix", t, a[:, 2])
-        fd.add("lat", t, a[:, 5]); fd.add("lon", t, a[:, 6])
-        fd.add("alt_msl", t, -a[:, 9])
-        fd.meta["home"] = (float(a[0, 3]), float(a[0, 4]))
+        _add_gps(fd, arr["gps"], T)
     if "pwr" in arr:
         a = arr["pwr"]
         fd.add("volt", T(a), a[:, 1])
+        _add_rc(fd, a, T)
     if "v_dianji" in arr:
         a = arr["v_dianji"]
         t = T(a)
         k = 1
         for i in range(1, a.shape[1]):
             col = a[:, i]
-            if np.all(col == 60000) or np.all(col == 0):
+            if np.all(col == 60000) or np.all(col == 0) or np.ptp(col) == 0:
                 continue
             fd.add(f"motor_{k}", t, col)
             k += 1
@@ -174,6 +170,12 @@ def load_rlog(path: str) -> FlightData:
             t = T(a)
             for i in range(1, a.shape[1]):
                 fd.add(f"adrc_{ax}_{i - 1}", t, a[:, i])
+    _add_attitude_setpoint(fd)
+    if "v_thr" in arr:
+        a = arr["v_thr"]
+        t = T(a)
+        for i in range(1, a.shape[1]):
+            fd.add(f"thr_{i - 1}", t, a[:, i])
     if "v_lingpian" in arr:
         fd.meta["lingpian_zero_bias_last"] = [round(float(v), 4) for v in arr["v_lingpian"][-1, 1:]]
     if "x1c40" in arr:
@@ -189,12 +191,12 @@ def load_rlog(path: str) -> FlightData:
             fd.events.append(Event(float(t[i + 1]), "arm" if spinning[i + 1] else "disarm",
                                    "Motors started (armed)" if spinning[i + 1] else "Motors stopped"))
 
-    mh = __import__("re").search(rb"RLog\d{8,14}", buf[:64])
+    mh = __import__("re").search(rb"(RLog\d{8,14}|RFly\w*\s?\d{8,14})", buf[:64])
     if mh:
         header = mh.group().decode()
     t0 = min(s[0][0] for s in fd.series.values()) if fd.series else 0.0
     fd.meta.update({
-        "format": "RFly binary log (.rlog)",
+        "format": "RFly binary log (.rlog/.rflog)",
         "file_header": header,
         "tick_seconds": tick_s,
         "boot_time_at_log_start_s": round(t0, 2),
@@ -207,3 +209,133 @@ def load_rlog(path: str) -> FlightData:
     })
     fd.shift_time(t0)
     return fd
+
+
+# ---------------------------------------------------------------- helpers
+def _add_gps(fd: FlightData, a: np.ndarray, T):
+    """GPS packets 0x1C/96. Byte 0 = receiver id (low 7 bits) + 'healthy' flag (bit 7).
+
+    Some airframes carry two receivers whose packets are interleaved; mixing them gives
+    nonsense (satellite count jumping 15 <-> 27), so each receiver gets its own channels
+    (gps1_*, gps2_*) and the legacy channels (gps_sats, lat, lon ...) come from the
+    receiver that was healthy most of the time.
+    """
+    sub = a[:, -1].astype(int)
+    rid = sub & 0x7F
+    ids = sorted(set(rid.tolist()))
+    best, best_ok = None, -1
+    info = {}
+    for k, r in enumerate(ids, start=1):
+        m = rid == r
+        b = a[m]
+        t = T(b)
+        ok = (sub[m] & 0x80) > 0
+        pre = f"gps{k}_" if len(ids) > 1 else "gps_"
+        if len(ids) > 1:
+            fd.add(pre + "sats", t, b[:, 1]); fd.add(pre + "fix", t, b[:, 2])
+            fd.add(pre + "lat", t, b[:, 5]); fd.add(pre + "lon", t, b[:, 6])
+            fd.add(pre + "healthy", t, ok.astype(float))
+            fd.add(pre + "vn", t, b[:, 10]); fd.add(pre + "ve", t, b[:, 11])
+        info[f"GPS{k}"] = {"packet_id": int(r), "samples": int(m.sum()), "healthy_pct": round(100 * ok.mean(), 1),
+                           "home": (float(b[0, 3]), float(b[0, 4]))}
+        score = ok.sum() + 1e-3 * m.sum()
+        if score > best_ok:
+            best, best_ok = r, score
+    m = rid == best
+    b = a[m]
+    t = T(b)
+    fd.add("gps_sats", t, b[:, 1]); fd.add("gps_fix", t, b[:, 2])
+    fd.add("lat", t, b[:, 5]); fd.add("lon", t, b[:, 6])
+    fd.add("alt_msl", t, -b[:, 9])
+    fd.meta["home"] = (float(a[0, 3]), float(a[0, 4]))
+    fd.meta["gps_receivers"] = info
+    if len(ids) > 1:
+        fd.meta["gps_primary"] = "GPS%d" % (ids.index(best) + 1)
+
+
+def _add_rc(fd: FlightData, a: np.ndarray, T):
+    """RC stick inputs, found in the power packet (0x01) floats 2..5, scaled 0..100 (centre ~50).
+
+    Identified from the flight response on 202612091845.rflog: f[2] moves exactly when the model
+    climbs/descends (throttle), f[3] when it turns (yaw), f[5]/f[4] when the roll/pitch setpoint
+    changes. All four sit in their corners during the arming gesture. Pitch/yaw stick polarity
+    is NOT confirmed (see meta 'rc_note').
+    """
+    if a.shape[1] < 7:
+        return
+    sticks = a[:, 3:7]
+    if not (np.nanmin(sticks) >= -1 and np.nanmax(sticks) <= 101 and np.ptp(sticks[:, 0]) > 20):
+        return   # does not look like stick data
+    t = T(a)
+    for i, n in enumerate(("rc_throttle", "rc_yaw", "rc_pitch", "rc_roll")):
+        fd.add(n, t, sticks[:, i])
+    for i in range(4):
+        if a.shape[1] > 7 + i:
+            fd.add(f"rc_aux{i + 1}", t, a[:, 7 + i])
+    fd.meta["rc_note"] = ("RC sticks decoded from power-packet floats 2-5 (0-100, centre ~50). Verified from the flight "
+                          "response on two logs: throttle high = climb; pitch low = nose DOWN / forward; roll low = roll "
+                          "left; yaw low = heading increases (turn right). Confirm once on the bench with the log running.")
+
+
+def _add_attitude_setpoint(fd: FlightData):
+    """Reconstruct roll/pitch attitude setpoints from the ADRC debug vectors.
+
+    The ADRC outer loop logs a rate command r_cmd = k*(angle_sp - angle). Find the element that,
+    at high frequency, is a pure negative multiple of the measured angle (|corr| > 0.95), estimate
+    k from that, then angle_sp = angle + r_cmd / k.
+    """
+    try:
+        from scipy.signal import butter, sosfiltfilt
+    except Exception:
+        return
+    for ax, ang in (("rol", "roll"), ("pit", "pitch")):
+        if not fd.has(ang):
+            continue
+        k = 0
+        cands = []
+        while fd.has(f"adrc_{ax}_{k}"):
+            cands.append(k)
+            k += 1
+        if not cands:
+            continue
+        tx, _ = fd.get(f"adrc_{ax}_0")
+        if len(tx) < 500:
+            continue
+        fs = 1.0 / np.median(np.diff(tx))
+        a = np.radians(np.interp(tx, *fd.get(ang)))
+        sos = butter(2, 2.0, "highpass", fs=fs, output="sos")
+        # fit only in calm flight (|angle| < 25 deg for +-1 s, motors above idle); filter each calm
+        # stretch on its own so crash tumbling / ground time cannot leak in through the filter
+        from scipy.ndimage import maximum_filter1d
+        calm = maximum_filter1d(np.abs(np.degrees(a)), size=max(3, int(2 * fs))) < 25
+        mnames = fd.motor_names()
+        if mnames:
+            mm = np.min(np.vstack([np.interp(tx, *fd.get(n)) for n in mnames]), axis=0)
+            calm &= mm > np.min(mm) + 80
+        segs = [(i0, i1) for i0, i1 in _true_runs(calm) if i1 - i0 > 4 * fs]
+        if not segs:
+            continue
+        def hp(v):
+            return np.concatenate([sosfiltfilt(sos, v[i0:i1])[int(fs):-int(fs)] for i0, i1 in segs])
+        ah = hp(a)
+        for k in cands:
+            x = fd.get(f"adrc_{ax}_{k}")[1]
+            if not np.all(np.isfinite(x)):
+                continue
+            xh = hp(x)
+            den = np.sum(ah ** 2)
+            if den <= 0 or np.std(xh) == 0:
+                continue
+            r = np.corrcoef(xh, ah)[0, 1]
+            if r < -0.95:
+                kp = -np.sum(xh * ah) / den
+                fd.add(f"{ang}_sp", tx, np.degrees(a + x / kp))
+                fd.meta.setdefault("setpoint_source", {})[ang] = (
+                    f"reconstructed from ADRC element {k} (rate command = {kp:.2f} x angle error, fit r={-r:.3f})")
+                break
+
+
+def _true_runs(mask):
+    m = np.concatenate([[False], np.asarray(mask, bool), [False]])
+    d = np.diff(m.astype(int))
+    return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
